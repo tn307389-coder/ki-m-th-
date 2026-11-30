@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  backend:
+    name: Backend API tests (JUnit 5)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: Backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Run API + Auth tests
+        run: mvn -B -ntp test
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-reports
+          path: |
+            Backend/target/surefire-reports
+            Backend/target/extent-report
+          if-no-files-found: ignore
+
+  frontend:
+    name: Frontend build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: Fontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: Fontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production bundle
+        run: npm run build
+
+  e2e:
+    name: Selenium UI tests (E2E)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: Fontend/package-lock.json
+
+      - name: Install and build frontend
+        working-directory: Fontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package backend
+        working-directory: Backend
+        run: mvn -B -ntp -DskipTests package
+
+      - name: Start backend on :8080
+        working-directory: Backend
+        run: |
+          nohup java -jar target/pawcafe-api-*.jar > "$RUNNER_TEMP/backend.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/backend.pid"
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8080/api/pets > /dev/null; then
+              echo "Backend is up"; break
+            fi
+            sleep 2
+          done
+
+      - name: Start frontend dev server on :5173
+        working-directory: Fontend
+        run: |
+          nohup npm run dev -- --host 127.0.0.1 --port 5173 --strictPort > "$RUNNER_TEMP/frontend.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/frontend.pid"
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:5173 > /dev/null; then
+              echo "Frontend is up"; break
+            fi
+            sleep 2
+          done
+
+      - name: Run Selenium tests
+        working-directory: Backend
+        run: >-
+          mvn -B -ntp test
+          -Dselenium.enabled=true
+          -Dapp.baseUrl=http://127.0.0.1:5173
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selenium-reports
+          path: |
+            Backend/target/surefire-reports
+            Backend/target/extent-report
+            Backend/target/selenium-screenshots
+          if-no-files-found: ignore
+
+      - name: Stop servers and dump logs
+        if: always()
+        run: |
+          kill "$(cat "$RUNNER_TEMP/backend.pid")" 2>/dev/null || true
+          kill "$(cat "$RUNNER_TEMP/frontend.pid")" 2>/dev/null || true
+          echo "===== backend.log ====="; tail -n 100 "$RUNNER_TEMP/backend.log" || true
+          echo "===== frontend.log ====="; tail -n 100 "$RUNNER_TEMP/frontend.log" || true
